@@ -22,6 +22,14 @@ Outcomes are `http`, `transport_error`, `canceled`, `capacity`, and `late_tick`.
 
 `test_routed.py` drives the exact three-endpoint acceptance scenarios with real servers (contended borrow/cancel on Y with X/Y protected sends and Z ordinary surviving; Y calibration 503 restricting protected to X with the second entry `capacity`; missing-row evidence exclusion; slot/tick/validation edge cases; IPv6 loopback; and connection refusal).
 
+## Long-plan windowed campaign (`Campaign`)
+
+`Campaign(host, port, plan_path, scratch, *, slots, path="/health", timeout=2)` is a context manager for the long-period, windowed-evidence scenario. `plan_path` is a regular file of 1–2,000,000 little-endian unsigned 64-bit ticks that must be non-decreasing; the whole plan is bound to the opened inode and validated at construction (malformed content raises `ValueError`). Atomically replacing the path later leaves the bound run on the original file, which is never written. `host` is a numeric loopback address and `slots` is an integer in 1..4. `scratch` is the caller's exclusive directory: the compact fixed-width result store (`24` bytes per index, at most 48 MiB at full scale) is the only temp file and is removed on exit.
+
+The control thread drives `tick(now)` with the same strict-increasing non-negative integer and index/slot semantics as `Probe`: skipped due ticks are `late_tick`, due items without a free slot are `capacity`, neither is redelivered, and a free slot sends the unchanged GET (sampling to response headers) yielding `http` or `transport_error` with `service_ns` on sampled rows. `cut()` returns the number of indices expired by the last successful tick (including in-flight requests; 0 before the first tick). `drain()` waits for dispatched requests and returns `None`.
+
+The archive thread calls `publish(cut, start, limit, sink)` with strict integer arguments satisfying `0 <= start <= cut <= cut()` and `1 <= limit <= 256` (invalid input raises `ValueError`). One page covers `[start, min(cut, start + limit))`; an empty page or a page with any non-terminal row returns `start` without calling `sink` and without waiting. A complete page calls `sink(cut, start, rows)` exactly once with a tuple of `Result` rows in index order; a successful callback returns the next page index, while a callback exception propagates unchanged and retrying the same arguments reproduces the identical page and pagination identity. The sink runs outside the state lock, so a paused or failing archive callback never blocks `tick`, `cut`, or `drain`; context exit waits for in-flight publish calls to finish and then tears down the pool and spill files. `test_campaign.py` mirrors the exact two-million-index one-slot acceptance (held first GET, jump to 302 with cut 1,999,999, last-four `late_tick`/`capacity` page, atomic plan replacement to `[999]`, 200 release, paused/failed old page, second GET at 303 returning 503, exactly two GETs) plus validation, paging, retry identity, concurrency and refusal tests; the full module also passes under `ulimit -v 65536`.
+
 ## Run locally
 
 Python 3.9+ with the standard library. The demos and tests use real local HTTP servers with synthetic responses and synchronization events; they require no external service or fixed port.
@@ -32,6 +40,7 @@ python3 -m venv .venv
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
 .venv/bin/python -B -m unittest -v test_routed
+.venv/bin/python -B -m unittest -v test_campaign
 ```
 
 ```text
