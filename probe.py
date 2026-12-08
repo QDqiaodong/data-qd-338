@@ -5,12 +5,15 @@ from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
 from ipaddress import ip_address
 from collections.abc import Mapping
+import json
 import os
+import re
 import socket
 import stat
 import struct
 import tempfile
 import threading
+from socketserver import StreamRequestHandler, ThreadingMixIn, UnixStreamServer
 from time import perf_counter_ns
 from typing import Optional
 
@@ -952,3 +955,450 @@ class Campaign:
             view = view[written:]
         self._wbuf = bytearray()
         self._wbuf_start = 0
+
+
+# ---------------------------------------------------------------------------
+# FailoverProbe: a long-lived supervisor that survives its control process.
+#
+# The supervisor owns the plan state and every HTTP worker.  Control processes
+# ("drivers") attach over a local Unix-domain socket and may exit independently;
+# killing a driver never tears down an in-flight GET.  Each ``claim`` starts a
+# fresh term and revokes the previous term's control eligibility; only the
+# current term may drive ``tick``.  Samples that were accepted but never reached
+# a terminal state keep occupying their slots across terms, so an index due with
+# every slot busy is recorded as ``capacity`` and never retried.
+#
+# Targets are cooperative and retain per-sample state.  When the supervisor can
+# no longer observe the GET itself (the driver that owned its socket was killed,
+# the connection was reset, ...) the worker reconciles the outcome with HEAD
+# requests on the same path carrying the same run/index identity:
+#   * 202: received, still processing -> keep the slot, poll again;
+#   * 200 + X-Probe-Status: the GET's final HTTP status -> terminal ``http``;
+#   * 404: never received.  Only after the local I/O has stopped may the worker
+#     add ``X-Probe-Seal: 1``; a sealed 404 also seals the identity, so a later
+#     GET for it is rejected by the target.  The sample ends as
+#     ``transport_error`` with no status.
+# A HEAD never counts as load and an identity never gets more than one GET.
+# ---------------------------------------------------------------------------
+
+FAILOVER_MIN_SLOTS = 1
+FAILOVER_MAX_SLOTS = 4
+FAILOVER_MIN_PLAN = 1
+FAILOVER_MAX_PLAN = 64
+FAILOVER_MAX_CLAIMS = 8
+_RUN_ID_RE = re.compile(r"[A-Za-z0-9]{1,32}\Z")
+_RECONCILE_POLL = 0.02
+_HEADER_RUN = "X-Probe-Run"
+_HEADER_INDEX = "X-Probe-Index"
+_HEADER_STATUS = "X-Probe-Status"
+_HEADER_SEAL = "X-Probe-Seal"
+
+
+def _failover_get(index, run_id, host, port, path, timeout):
+    """Issue the unique GET for one identity and return its HTTP status."""
+    conn = HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={
+            _HEADER_RUN: run_id,
+            _HEADER_INDEX: str(index),
+        })
+        with conn.getresponse() as response:
+            status = response.status
+            # Drain so the connection is fully settled before it is closed.
+            response.read()
+            return status
+    finally:
+        conn.close()
+
+
+def _failover_reconcile(index, run_id, host, port, path, timeout, closing):
+    """Determine a lost sample's outcome from the cooperative target ledger.
+
+    The local GET I/O has already stopped, so sealing is permitted from the
+    first poll.  Runs until a terminal observation appears or the supervisor
+    shuts down; targets used with this probe guarantee completion.
+    """
+    while not closing.is_set():
+        conn = HTTPConnection(host, port, timeout=timeout)
+        try:
+            conn.request("HEAD", path, headers={
+                _HEADER_RUN: run_id,
+                _HEADER_INDEX: str(index),
+                _HEADER_SEAL: "1",
+            })
+            with conn.getresponse() as response:
+                status = response.status
+                final = response.getheader(_HEADER_STATUS)
+                response.read()
+        except (OSError, HTTPException):
+            closing.wait(_RECONCILE_POLL)
+            continue
+        finally:
+            conn.close()
+
+        if status == 202:
+            # Received but unfinished: the sample still occupies its slot.
+            closing.wait(_RECONCILE_POLL)
+            continue
+        if status == 200:
+            try:
+                return "http", int(final)
+            except (TypeError, ValueError):
+                # A ledger that claims completion without a status is not a
+                # terminal observation; keep polling for a consistent one.
+                closing.wait(_RECONCILE_POLL)
+                continue
+        if status == 404:
+            # Sealed before the target ever received the GET.
+            return "transport_error", None
+        closing.wait(_RECONCILE_POLL)
+    return "transport_error", None
+
+
+def _failover_worker(index, planned, run_id, endpoint, closing):
+    """Run one accepted sample to its terminal ``(outcome, status)`` pair."""
+    host, port, path, timeout = endpoint
+    try:
+        status = _failover_get(index, run_id, host, port, path, timeout)
+        return "http", status
+    except (OSError, HTTPException):
+        # The local I/O has stopped by the time the exception is raised; the
+        # target ledger now owns the truth about this identity.
+        return _failover_reconcile(index, run_id, host, port, path, timeout,
+                                   closing)
+
+
+class _FailoverServer(ThreadingMixIn, UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, socket_path, handler, probe):
+        super().__init__(socket_path, handler)
+        self.probe = probe
+        self.socket_path = socket_path
+
+
+class _FailoverHandler(StreamRequestHandler):
+    def _write(self, payload):
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def handle(self):
+        probe = self.server.probe  # type: ignore[attr-defined]
+        try:
+            raw = self.rfile.readline()
+            if not raw:
+                return
+            request = json.loads(raw.decode("utf-8"))
+            op = request.get("op")
+            if op == "claim":
+                self._write({"ok": True, "term": probe.claim()})
+            elif op == "tick":
+                due = probe.tick(request["now"], term=request["term"])
+                self._write({"ok": True, "due": due})
+            elif op == "result":
+                row = probe.result(request["index"])
+                self._write({"ok": True, "row": row})
+            elif op == "drain":
+                probe.drain()
+                self._write({"ok": True})
+            else:
+                self._write({"ok": False, "error": "ValueError",
+                             "message": f"unknown operation {op!r}"})
+        except ValueError as exc:
+            self._write({"ok": False, "error": "ValueError",
+                         "message": str(exc)})
+        except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            self._write({"ok": False, "error": "ValueError",
+                         "message": f"malformed control request: {exc}"})
+
+
+class _FailoverClient:
+    """Driver-side proxy for a supervisor reachable at ``address``."""
+
+    def __init__(self, address, timeout=30):
+        self._address = address
+        self._timeout = timeout
+        self._term = None
+
+    def _call(self, payload):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(self._timeout)
+            sock.connect(self._address)
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+            chunks = []
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        if not chunks:
+            raise ValueError("supervisor closed the control connection")
+        response = json.loads(b"".join(chunks).decode("utf-8"))
+        if not response.get("ok"):
+            raise ValueError(response.get("message", "supervisor rejected request"))
+        return response
+
+    def claim(self):
+        """Start a new term on the supervisor and bind this client to it."""
+        term = self._call({"op": "claim"})["term"]
+        self._term = term
+        return term
+
+    def tick(self, now):
+        if self._term is None:
+            raise ValueError("claim() must succeed before tick()")
+        return self._call({"op": "tick", "now": now,
+                           "term": self._term})["due"]
+
+    def result(self, index):
+        row = self._call({"op": "result", "index": index})["row"]
+        if row is None:
+            return None
+        return tuple(row)
+
+    def drain(self):
+        self._call({"op": "drain"})
+        return None
+
+
+def attach(address, *, timeout=30):
+    """Connect to a live :class:`FailoverProbe` supervisor.
+
+    Returns a client exposing ``claim``, ``tick``, ``result`` and ``drain``
+    with the same semantics as the supervisor object (``tick`` is eligible only
+    after this client's own successful ``claim``).  The client never owns the
+    run state and may exit at any time without disturbing in-flight samples.
+    """
+    if not isinstance(address, str) or not address:
+        raise ValueError("address must be a non-empty string")
+    return _FailoverClient(address, timeout)
+
+
+class FailoverProbe:
+    """Restart-tolerant open-loop probe driven through replaceable terms.
+
+    The supervisor lives in a long-lived process (typically via ``with``).
+    Independently exiting driver processes connect through the string returned
+    by :attr:`address` and :func:`attach`; their death never cancels accepted
+    HTTP work.  ``claim`` starts a new term and revokes the previous term; only
+    the current term may accept ticks.  Slot accounting, terminal outcomes and
+    the target-side sample ledger all survive term changes.
+    """
+
+    def __init__(self, host, port, run_id, arrivals, *, slots,
+                 path="/health", timeout=2):
+        if not isinstance(host, str):
+            raise ValueError("host must be a numeric loopback address")
+        try:
+            address = ip_address(host)
+        except ValueError as exc:
+            raise ValueError(f"host {host!r} is not a numeric IP address") from exc
+        if not address.is_loopback:
+            raise ValueError("only numeric loopback endpoints are supported")
+        if type(port) is not int or isinstance(port, bool) or not 0 <= port <= 65535:
+            raise ValueError("port must be an integer in 0..65535")
+        if not isinstance(path, str) or not path:
+            raise ValueError("path must be a non-empty string")
+        if not isinstance(run_id, str) or _RUN_ID_RE.fullmatch(run_id) is None:
+            raise ValueError(
+                "run_id must be 1..32 ASCII letters or digits and unique on the target")
+        if isinstance(arrivals, (str, bytes)) or not isinstance(arrivals, (list, tuple)):
+            raise ValueError("arrivals must be a list or tuple of ticks")
+        plan = tuple(arrivals)
+        if not FAILOVER_MIN_PLAN <= len(plan) <= FAILOVER_MAX_PLAN:
+            raise ValueError(
+                f"arrivals must contain {FAILOVER_MIN_PLAN}..{FAILOVER_MAX_PLAN} ticks")
+        if any(type(tick) is not int or tick < 0 for tick in plan):
+            raise ValueError("arrivals must be nonnegative integers")
+        if any(left > right for left, right in zip(plan, plan[1:])):
+            raise ValueError("arrivals must be non-decreasing")
+        if type(slots) is not int or isinstance(slots, bool):
+            raise ValueError("slots must be an integer")
+        if not FAILOVER_MIN_SLOTS <= slots <= FAILOVER_MAX_SLOTS:
+            raise ValueError(
+                f"slots must be in {FAILOVER_MIN_SLOTS}..{FAILOVER_MAX_SLOTS}")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError("timeout must be positive")
+
+        self.arrivals = plan
+        self.run_id = run_id
+        self._endpoint = (host, port, path, float(timeout))
+        self._slots = slots
+
+        self._lock = threading.Lock()
+        self._term = 0
+        self._claims = 0
+        self._last_tick = -1
+        self._last_due = 0
+        self._next = 0
+        self._pending = {}    # index -> Future
+        self._results = {}    # index -> (index, planned, outcome, status)
+        self._closing = threading.Event()
+        self._pool = ThreadPoolExecutor(max_workers=slots)
+
+        self._tmpdir = tempfile.mkdtemp(prefix="failover-probe-")
+        self._socket_path = os.path.join(self._tmpdir, "control.sock")
+        self._server = None
+        self._server_thread = None
+        try:
+            self._server = _FailoverServer(
+                self._socket_path, _FailoverHandler, self)
+            self._server_thread = threading.Thread(
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 0.02}, daemon=True)
+            self._server_thread.start()
+        except BaseException:
+            # Never leak the socket directory or worker pool on a failed start.
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    @property
+    def address(self):
+        """Opaque string address passable to :func:`attach` in another process."""
+        return self._socket_path
+
+    def close(self):
+        """Stop accepting control and release local resources.
+
+        Accepted samples whose target guarantees completion are best drained
+        first; shutdown does not wait for held HTTP responses.
+        """
+        if self._closing.is_set():
+            return
+        self._closing.set()
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+            except Exception:
+                pass
+            self._server.server_close()
+        self._pool.shutdown(wait=False)
+        try:
+            os.unlink(self._socket_path)
+        except OSError:
+            pass
+        try:
+            os.rmdir(self._tmpdir)
+        except OSError:
+            pass
+
+    def claim(self):
+        """Start a new term, revoke the previous term, and return its integer.
+
+        At most :data:`FAILOVER_MAX_CLAIMS` terms may be started; the ninth
+        call raises ``ValueError`` without changing the active term.  Never
+        waits for in-flight HTTP work.
+        """
+        with self._lock:
+            if self._closing.is_set():
+                raise ValueError("supervisor is closing")
+            if self._claims >= FAILOVER_MAX_CLAIMS:
+                raise ValueError(
+                    f"at most {FAILOVER_MAX_CLAIMS} claim() calls are allowed")
+            self._claims += 1
+            self._term += 1
+            return self._term
+
+    def tick(self, now, *, term=None):
+        """Process every plan item due at ``now`` and return how many were due.
+
+        ``now`` must be a strictly increasing nonnegative int; calling with the
+        most recently accepted value replays that tick and returns the same due
+        count without advancing the plan, even when the original tick was
+        accepted by a previous term.  Backward ticks, stale terms and invalid
+        arguments raise ``ValueError`` and change nothing.  Dispatch decisions
+        for all due indices are fixed before this returns; the call never waits
+        for HTTP completion.
+        """
+        if type(now) is not int or isinstance(now, bool) or now < 0:
+            raise ValueError("ticks must be strictly increasing nonnegative integers")
+        if term is not None and (type(term) is not int or isinstance(term, bool)):
+            raise ValueError("term must be the integer returned by claim()")
+
+        with self._lock:
+            if self._closing.is_set():
+                raise ValueError("supervisor is closing")
+            if term is not None and term != self._term:
+                raise ValueError("tick rejected: term is no longer in control")
+            if now < self._last_tick:
+                raise ValueError("ticks must not go backwards")
+            if now == self._last_tick:
+                # Idempotent replay, including ticks accepted by an old term.
+                return self._last_due
+            self._reap_done_locked()
+
+            due = 0
+            while self._next < len(self.arrivals) and self.arrivals[self._next] <= now:
+                index = self._next
+                planned = self.arrivals[index]
+                self._next += 1
+                due += 1
+                if planned < now:
+                    self._results[index] = (index, planned, "late_tick", None)
+                elif len(self._pending) == self._slots:
+                    # Accepted-but-unfinished samples keep their slots across
+                    # terms, so a full slot table is capacity, not a retry.
+                    self._results[index] = (index, planned, "capacity", None)
+                else:
+                    future = self._pool.submit(
+                        _failover_worker, index, planned, self.run_id,
+                        self._endpoint, self._closing)
+                    self._pending[index] = future
+
+            self._last_tick = now
+            self._last_due = due
+            return due
+
+    def result(self, index):
+        """Return ``(index, planned, outcome, status)`` for a terminal index.
+
+        Out-of-range indices raise ``ValueError``; an index that has not come
+        due, or whose accepted sample is still in flight, returns ``None``.
+        Non-HTTP outcomes carry ``status=None``.
+        """
+        if type(index) is not int or isinstance(index, bool) or not 0 <= index < len(self.arrivals):
+            raise ValueError("index is outside the plan")
+        with self._lock:
+            self._reap_done_locked()
+            row = self._results.get(index)
+            return None if row is None else tuple(row)
+
+    def drain(self):
+        """Wait for every dispatched sample to reach a terminal state.
+
+        Returns ``None`` and never advances the plan.
+        """
+        while True:
+            with self._lock:
+                futures = list(self._pending.values())
+                if not futures:
+                    return None
+            for future in futures:
+                try:
+                    future.result()
+                except Exception:
+                    # _failover_worker already converts failures into outcomes;
+                    # guard an unexpected worker death so the index still ends.
+                    pass
+            with self._lock:
+                self._reap_done_locked()
+
+    def _reap_done_locked(self):
+        for index, future in tuple(self._pending.items()):
+            if not future.done():
+                continue
+            try:
+                outcome, status = future.result()
+            except Exception:
+                outcome, status = "transport_error", None
+            self._pending.pop(index, None)
+            self._results[index] = (index, self.arrivals[index], outcome, status)
