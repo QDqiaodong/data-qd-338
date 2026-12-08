@@ -1402,3 +1402,555 @@ class FailoverProbe:
                 outcome, status = "transport_error", None
             self._pending.pop(index, None)
             self._results[index] = (index, self.arrivals[index], outcome, status)
+
+
+# ---------------------------------------------------------------------------
+# RangeCanary: body-level acceptance for a download candidate.
+#
+# The original probes only measure response headers.  RangeCanary verifies the
+# actual bytes a candidate source delivers against a guaranteed-unchanged
+# numeric-loopback reference object of the same strong ETag and length.
+# Bodies are processed in 1 MiB blocks (numbered from zero, the last block may
+# be short) and the verified reference body is spooled to the caller's
+# exclusive scratch directory so later delivery can re-check every candidate
+# block against the audit-time reference without holding the object in RAM.
+# ---------------------------------------------------------------------------
+
+RANGE_CHUNK_SIZE = 1 << 20
+RANGE_MIN_SIZE = 1
+RANGE_MAX_SIZE = 128 << 20
+_RANGE_CONTENT_RANGE_RE = re.compile(
+    r"^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*\Z", re.IGNORECASE)
+
+
+def _validate_loopback_target(target, label):
+    """Validate a ``(host, port, path)`` numeric-loopback endpoint."""
+    try:
+        host, port, path = target
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be (host, port, path)") from exc
+    if not isinstance(host, str):
+        raise ValueError(f"{label} host must be a numeric loopback address")
+    try:
+        address = ip_address(host)
+    except ValueError as exc:
+        raise ValueError(
+            f"{label} host {host!r} is not a numeric IP address") from exc
+    if not address.is_loopback:
+        raise ValueError("only numeric loopback endpoints are supported")
+    if type(port) is not int or isinstance(port, bool) or not 0 <= port <= 65535:
+        raise ValueError(f"{label} port must be an integer in 0..65535")
+    if not isinstance(path, str) or not path:
+        raise ValueError(f"{label} path must be a non-empty string")
+    return host, port, path
+
+
+def _parse_content_length(value):
+    if value is None:
+        return None
+    try:
+        length = int(value)
+    except (TypeError, ValueError):
+        return None
+    return length if length >= 0 else None
+
+
+def _read_response_block(response, size):
+    """Read one block of at most ``size`` bytes from an HTTP response.
+
+    Loops bounded ``read`` calls so a buffered reader cannot return a partial
+    block as if it were complete.  Returns the bytes actually received; a
+    result shorter than ``size`` denotes a truncated body.  All allocations
+    are bounded by the 1 MiB block plus the response reader's small buffers.
+    """
+    parts = []
+    remaining = size
+    while remaining > 0:
+        part = response.read(remaining)
+        if not part:
+            break
+        parts.append(part)
+        remaining -= len(part)
+    if not parts:
+        return b""
+    if len(parts) == 1:
+        return parts[0]
+    return b"".join(parts)
+
+
+def _first_difference_within(left, right):
+    """Return the first offset within two equal-length blocks that differs."""
+    scan = 4096
+    for start in range(0, len(left), scan):
+        end = min(start + scan, len(left))
+        if left[start:end] != right[start:end]:
+            for index in range(start, end):
+                if left[index] != right[index]:
+                    return index
+    return None
+
+
+def _check_plain_identity(response, etag, size):
+    """A plain audit GET is usable only with 200 + exact ETag + exact length."""
+    if response.status != 200:
+        return False
+    if response.getheader("ETag") != etag:
+        return False
+    if _parse_content_length(response.getheader("Content-Length")) != size:
+        return False
+    return True
+
+
+def _check_range_identity(response, etag, start, end_inclusive, total, length):
+    """Verify a conditional range response; raise ``OSError`` on any mismatch.
+
+    Checks the 206 status, the strong ETag, the ``Content-Range``
+    ``bytes start-end/total`` and the declared range length.
+    """
+    if response.status != 206:
+        raise OSError(f"range GET expected HTTP 206, got {response.status}")
+    if response.getheader("ETag") != etag:
+        raise OSError("range GET ETag does not match the verified object")
+    match = _RANGE_CONTENT_RANGE_RE.match(
+        response.getheader("Content-Range") or "")
+    if match is None:
+        raise OSError(
+            "range GET has no valid Content-Range: "
+            f"{response.getheader('Content-Range')!r}")
+    range_start, range_end, range_total = match.groups()
+    if (int(range_start), int(range_end)) != (start, end_inclusive):
+        raise OSError(
+            f"Content-Range covers {range_start}-{range_end}, "
+            f"expected {start}-{end_inclusive}")
+    if range_total != "*" and int(range_total) != total:
+        raise OSError(
+            f"Content-Range total {range_total} does not match object size {total}")
+    if _parse_content_length(response.getheader("Content-Length")) != length:
+        raise OSError(
+            "range GET Content-Length does not match the requested block length")
+
+
+class _CanaryEvidence:
+    """The frozen result of the latest successful :meth:`RangeCanary.audit`."""
+
+    __slots__ = ("qualified", "qualified_set", "first_diff", "complete",
+                 "size", "chunk_count", "etag", "ref_fd", "ref_path")
+
+    def __init__(self, qualified, first_diff, complete, size, chunk_count,
+                 etag, ref_fd, ref_path):
+        self.qualified = qualified
+        self.qualified_set = frozenset(qualified)
+        self.first_diff = first_diff
+        self.complete = complete
+        self.size = size
+        self.chunk_count = chunk_count
+        self.etag = etag
+        self.ref_fd = ref_fd
+        self.ref_path = ref_path
+
+    def chunk_length(self, index):
+        return min(RANGE_CHUNK_SIZE, self.size - index * RANGE_CHUNK_SIZE)
+
+    def close_spool(self):
+        try:
+            os.close(self.ref_fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(self.ref_path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+
+class RangeCanary:
+    """Accept a download candidate by comparing delivered bytes blockwise.
+
+    ``reference`` and ``candidate`` are numeric-loopback ``(host, port, path)``
+    endpoints serving the same object: ``size`` bytes with the strong ``etag``.
+    The reference object is guaranteed unchanged for the lifetime of the
+    canary.  Bodies are cut into 1 MiB blocks numbered from zero (the final
+    block can be short).
+
+    :meth:`audit` issues one plain GET to each source (both requests are sent
+    before either body is consumed), verifies status/ETag/length and compares
+    the raw bytes block by block.  :meth:`deliver` streams the block interval
+    ``[start, stop)`` to ``sink`` in order, taking adjacent audit-qualified
+    blocks from the candidate via one conditional range GET per run and every
+    other block (and every failed/mismatched candidate block) from the
+    reference, each reference block requested at most once.
+
+    The canary is a context manager; leaving the context closes the spool file
+    and removes every temporary body file created in ``scratch``.
+    """
+
+    def __init__(self, reference, candidate, size, etag, scratch, *,
+                 timeout=2):
+        self._reference = _validate_loopback_target(reference, "reference")
+        self._candidate = _validate_loopback_target(candidate, "candidate")
+
+        if (type(size) is not int or isinstance(size, bool)
+                or not RANGE_MIN_SIZE <= size <= RANGE_MAX_SIZE):
+            raise ValueError(
+                f"size must be an integer in "
+                f"{RANGE_MIN_SIZE}..{RANGE_MAX_SIZE} bytes")
+        if not isinstance(etag, str) or not etag:
+            raise ValueError("etag must be the object's strong ETag string")
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+                or timeout <= 0:
+            raise ValueError("timeout must be positive")
+
+        scratch = os.fspath(scratch)
+        if not os.path.isdir(scratch):
+            raise ValueError("scratch must be an existing directory")
+        if not os.access(scratch, os.W_OK):
+            raise ValueError("scratch must be writable")
+
+        self._scratch = scratch
+        self._size = size
+        self._etag = etag
+        self._timeout = float(timeout)
+        self._chunk_count = (
+            (size + RANGE_CHUNK_SIZE - 1) // RANGE_CHUNK_SIZE)
+        self._audit = None
+        self._closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def chunk_count(self):
+        """Number of 1 MiB blocks (the last may be short) covering the object."""
+        return self._chunk_count
+
+    @property
+    def audit_evidence(self):
+        """The latest successful audit evidence, or ``None`` before audit."""
+        return self._audit
+
+    def close(self):
+        """Release the reference spool and remove its scratch temporary file."""
+        if self._closed:
+            return
+        self._closed = True
+        evidence = self._audit
+        self._audit = None
+        if evidence is not None:
+            evidence.close_spool()
+
+    # ------------------------------------------------------------------ audit
+
+    def audit(self):
+        """Compare one full plain GET from each source, block by block.
+
+        Returns ``(qualified_chunk_indices, first_difference_offset,
+        candidate_complete)``.  Only candidate blocks that were both fully
+        received and byte-identical to the verified reference are qualified;
+        the first-difference offset is reported only inside a block the
+        candidate received completely.  A candidate without valid response
+        headers yields an empty qualified tuple.  Any reference short read or
+        identity failure raises :class:`OSError` and leaves the previous audit
+        evidence in effect.
+        """
+        if self._closed:
+            raise ValueError("RangeCanary is closed")
+
+        ref_fd, ref_path = tempfile.mkstemp(
+            prefix="range-canary-ref-", suffix=".body", dir=self._scratch)
+        spool_owned = True
+        ref_conn = HTTPConnection(
+            self._reference[0], self._reference[1], timeout=self._timeout)
+        cand_conn = HTTPConnection(
+            self._candidate[0], self._candidate[1], timeout=self._timeout)
+        try:
+            try:
+                # Reserve the full logical length; the cap on scratch body
+                # files is one object (at most 128 MiB) for this spool.
+                os.ftruncate(ref_fd, self._size)
+            except BaseException:
+                os.close(ref_fd)
+                self._unlink_quiet(ref_path)
+                spool_owned = False
+                raise
+
+            # Issue BOTH requests before reading any response body.  A
+            # cooperative pair may synchronize the two transfers (the
+            # reference can wait for the candidate GET to arrive while the
+            # candidate withholds its body until the reference finishes);
+            # sequencing one full body before the other request would deadlock.
+            ref_conn.request("GET", self._reference[2])
+            cand_conn.request("GET", self._candidate[2])
+
+            ref_response = ref_conn.getresponse()
+            if not _check_plain_identity(ref_response, self._etag, self._size):
+                raise OSError(
+                    "reference response identity mismatch: "
+                    f"status={ref_response.status}, "
+                    f"ETag={ref_response.getheader('ETag')!r}, "
+                    f"Content-Length={ref_response.getheader('Content-Length')!r}")
+
+            # Spool the verified reference body in exact 1 MiB blocks.  A
+            # reference that is short or whose bytes cannot be fully read is
+            # fatal: this audit's evidence must not take effect.
+            offset = 0
+            while offset < self._size:
+                want = min(RANGE_CHUNK_SIZE, self._size - offset)
+                block = _read_response_block(ref_response, want)
+                if len(block) != want:
+                    raise OSError(
+                        "reference body ended before the declared length")
+                view = memoryview(block)
+                write_offset = offset
+                while view:
+                    written = os.pwrite(ref_fd, view, write_offset)
+                    if written <= 0:
+                        raise OSError("short write to reference spool")
+                    write_offset += written
+                    view = view[written:]
+                offset += len(block)
+
+            qualified = []
+            first_diff = None
+            candidate_complete = True
+
+            # A missing/invalid candidate response header is not fatal: the
+            # audit simply has no qualified blocks.
+            try:
+                cand_response = cand_conn.getresponse()
+            except (OSError, HTTPException):
+                cand_response = None
+
+            if cand_response is not None and _check_plain_identity(
+                    cand_response, self._etag, self._size):
+                chunk_index = 0
+                offset = 0
+                while offset < self._size:
+                    want = min(RANGE_CHUNK_SIZE, self._size - offset)
+                    try:
+                        block = _read_response_block(cand_response, want)
+                    except (OSError, HTTPException):
+                        candidate_complete = False
+                        break
+                    if len(block) != want:
+                        # Truncated block: keep every earlier fully compared
+                        # block; the partial block is neither qualified nor
+                        # searched for a difference offset.
+                        candidate_complete = False
+                        break
+
+                    ref_block = os.pread(ref_fd, want, offset)
+                    if len(ref_block) != want:
+                        raise OSError("failed to read back reference spool block")
+
+                    if block == ref_block:
+                        qualified.append(chunk_index)
+                    elif first_diff is None:
+                        local_diff = _first_difference_within(block, ref_block)
+                        if local_diff is not None:
+                            first_diff = offset + local_diff
+
+                    offset += want
+                    chunk_index += 1
+            else:
+                candidate_complete = False
+
+            evidence = _CanaryEvidence(
+                tuple(qualified), first_diff, candidate_complete,
+                self._size, self._chunk_count, self._etag,
+                ref_fd, ref_path)
+            previous = self._audit
+            self._audit = evidence
+            # The spool fd/path now belong to the evidence; the finally block
+            # must not close or unlink them.
+            spool_owned = False
+            if previous is not None:
+                previous.close_spool()
+            return evidence.qualified, evidence.first_diff, evidence.complete
+        finally:
+            for conn in (ref_conn, cand_conn):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if spool_owned:
+                try:
+                    os.close(ref_fd)
+                except OSError:
+                    pass
+                self._unlink_quiet(ref_path)
+
+    # ---------------------------------------------------------------- deliver
+
+    def deliver(self, start, stop, sink):
+        """Deliver verified blocks of ``[start, stop)`` to ``sink`` in order.
+
+        Adjacent blocks that were qualified by the latest successful audit are
+        fetched from the candidate with one conditional range GET per maximal
+        run; every other block is fetched from the reference with one
+        conditional range GET.  Candidate blocks that are truncated, misread or
+        byte-mismatched are replaced from the reference (the remainder of a
+        still-readable candidate response keeps its later good blocks).  Each
+        reference block is requested at most once.  Every delivered block is
+        verified against the audit-time reference before the single
+        ``sink(bytes)`` call; a sink exception propagates unchanged and triggers
+        no further fetch.  Returns the number of delivered bytes.
+        """
+        if (type(start) is not int or isinstance(start, bool)
+                or type(stop) is not int or isinstance(stop, bool)):
+            raise ValueError("start and stop must be integers")
+        if self._closed or self._audit is None:
+            raise ValueError("deliver requires a successful audit first")
+        evidence = self._audit
+        if not (0 <= start <= stop <= evidence.chunk_count):
+            raise ValueError(
+                f"require 0 <= start <= stop <= chunk count "
+                f"({evidence.chunk_count})")
+
+        delivered_bytes = (
+            min(stop * RANGE_CHUNK_SIZE, evidence.size)
+            - start * RANGE_CHUNK_SIZE)
+
+        index = start
+        while index < stop:
+            if index in evidence.qualified_set:
+                run_end = index + 1
+                while run_end < stop and run_end in evidence.qualified_set:
+                    run_end += 1
+                self._deliver_candidate_run(index, run_end, sink, evidence)
+                index = run_end
+            else:
+                block = self._fetch_reference_block(index, evidence)
+                sink(block)
+                index += 1
+
+        return delivered_bytes
+
+    def _deliver_candidate_run(self, start_chunk, stop_chunk, sink, evidence):
+        """Stream one candidate range GET covering ``[start_chunk, stop_chunk)``.
+
+        Blocks are verified in order and handed to ``sink`` as soon as they
+        are ready, so an order-preserving sink receives early blocks while
+        later candidate blocks are still in flight.  A bad/truncated block is
+        replaced from the reference; as long as the candidate response stream
+        stays aligned, later candidate blocks are still used.
+        """
+        start_offset = start_chunk * RANGE_CHUNK_SIZE
+        end_exclusive = min(stop_chunk * RANGE_CHUNK_SIZE, evidence.size)
+        end_inclusive = end_exclusive - 1
+        expected_length = end_exclusive - start_offset
+
+        conn = HTTPConnection(
+            self._candidate[0], self._candidate[1], timeout=self._timeout)
+        try:
+            try:
+                conn.request("GET", self._candidate[2], headers={
+                    "Range": f"bytes={start_offset}-{end_inclusive}",
+                    "If-Match": evidence.etag,
+                })
+                response = conn.getresponse()
+                _check_range_identity(
+                    response, evidence.etag, start_offset, end_inclusive,
+                    evidence.size, expected_length)
+            except (OSError, HTTPException):
+                # No usable candidate range response: every block in the run
+                # is taken from the reference (each requested exactly once).
+                for chunk in range(start_chunk, stop_chunk):
+                    sink(self._fetch_reference_block(chunk, evidence))
+                return
+
+            stream_broken = False
+            for chunk in range(start_chunk, stop_chunk):
+                want = evidence.chunk_length(chunk)
+                block = None
+                if not stream_broken:
+                    received = b""
+                    try:
+                        received = _read_response_block(response, want)
+                    except (OSError, HTTPException):
+                        received = b""
+
+                    if len(received) == want:
+                        reference_block = os.pread(
+                            evidence.ref_fd, want,
+                            chunk * RANGE_CHUNK_SIZE)
+                        if (len(reference_block) == want
+                                and received == reference_block):
+                            block = received
+
+                    if block is None:
+                        if len(received) != want:
+                            # The candidate framing is exhausted/desynced; later
+                            # blocks cannot be read from this same response.
+                            stream_broken = True
+                        # Truncated, misread or content-mismatched block:
+                        # only this affected block is补 from the reference.
+                        block = self._fetch_reference_block(chunk, evidence)
+                else:
+                    block = self._fetch_reference_block(chunk, evidence)
+
+                # The sink call is outside every network except block: a sink
+                # exception propagates verbatim and causes no extra fetch.
+                sink(block)
+        finally:
+            conn.close()
+
+    def _fetch_reference_block(self, chunk, evidence):
+        """Fetch and verify one complete block from the reference source.
+
+        Uses a conditional range GET with ``Range`` and ``If-Match`` and
+        validates 206/ETag/Content-Range/length plus the bytes against the
+        audit-time reference spool.  Failure raises :class:`OSError`.
+        """
+        offset = chunk * RANGE_CHUNK_SIZE
+        want = evidence.chunk_length(chunk)
+        end_inclusive = offset + want - 1
+
+        conn = HTTPConnection(
+            self._reference[0], self._reference[1], timeout=self._timeout)
+        try:
+            try:
+                conn.request("GET", self._reference[2], headers={
+                    "Range": f"bytes={offset}-{end_inclusive}",
+                    "If-Match": evidence.etag,
+                })
+                response = conn.getresponse()
+                _check_range_identity(
+                    response, evidence.etag, offset, end_inclusive,
+                    evidence.size, want)
+                block = _read_response_block(response, want)
+            except HTTPException as exc:
+                raise OSError(
+                    f"reference range GET for block {chunk} failed: {exc}") from exc
+
+            if len(block) != want:
+                raise OSError(
+                    f"reference block {chunk} truncated: "
+                    f"{len(block)}/{want} bytes")
+            expected = os.pread(evidence.ref_fd, want, offset)
+            if len(expected) != want or block != expected:
+                raise OSError(
+                    f"reference block {chunk} failed verification against "
+                    "the audit-time reference content")
+            return block
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _unlink_quiet(path):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
