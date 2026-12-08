@@ -1,5 +1,7 @@
 """Open-loop HTTP probes: fixed-plan ``Probe`` plus routed capacity waves."""
 
+from array import array
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPException
@@ -1954,3 +1956,485 @@ class RangeCanary:
             pass
         except OSError:
             pass
+
+
+# ---------------------------------------------------------------------------
+# SlotAudit: offline reconciliation of the controller ledger against the
+# target's receive/completion collectors.
+#
+# Two immutable little-endian files are read once at construction:
+#   plan:         1..2,000,000 x <IB>  (planned:u32 tick, reported:u8 0/1)
+#                 row number is the probe identity; planned is non-decreasing
+#                 and equal ticks form one batch already advanced by the controller
+#   observations: 0..6,000,000 x <IIBH> (index:u32, tick:u32, kind:u8,
+#                 status:u16), unordered; kind 0 is a receive (status 0),
+#                 kind 1 is a completion (status 100..599)
+#
+# Identical observation rows are merged.  Any conflict, unknown identity,
+# half-seen identity, receive-before-plan, completion-not-after-receive or
+# malformed/illegal input rejects the whole audit with ValueError and removes
+# every scratch temporary file.
+#
+# Memory discipline for the 64 MiB address-space acceptance: the merged
+# per-identity ledger lives in one fixed-width scratch file (10 bytes per
+# index, at most 20 MiB logical); the only resident structures are compact
+# ``array`` tables (batch starts, per-batch active counts and a tick difference
+# array).  Every query is a random-access pread over the bound files plus an
+# O(page) walk; no query rescans the plan or observations.
+# ---------------------------------------------------------------------------
+
+SLOT_AUDIT_MAX_PLAN = 2_000_000
+SLOT_AUDIT_MAX_OBSERVATIONS = 6_000_000
+SLOT_AUDIT_MAX_TICK = 2_000_000
+SLOT_AUDIT_MIN_SLOTS = 1
+SLOT_AUDIT_MAX_SLOTS = 4
+SLOT_AUDIT_MIN_LIMIT = 1
+SLOT_AUDIT_MAX_LIMIT = 256
+
+# 5 bytes per plan row: little-endian u32 planned tick + u8 controller report.
+_SLOT_PLAN_RECORD = struct.Struct("<IB")
+SLOT_PLAN_RECORD_SIZE = _SLOT_PLAN_RECORD.size
+
+# 11 bytes per observation row.
+_SLOT_OBS_RECORD = struct.Struct("<IIBH")
+SLOT_OBS_RECORD_SIZE = _SLOT_OBS_RECORD.size
+
+# 10 bytes per identity in the merged scratch ledger:
+#   recv tick (u32), completion tick (u32), completion status (u16).
+# Ticks never exceed 2,000,000 and completion statuses are >= 100, so the
+# u32 sentinel 0xFFFFFFFF and status 0 unambiguously mark absent fields.
+_SLOT_LEDGER_RECORD = struct.Struct("<IIH")
+SLOT_LEDGER_RECORD_SIZE = _SLOT_LEDGER_RECORD.size
+_SLOT_TICK_ABSENT = 0xFFFFFFFF
+
+_SLOT_PLAN_CHUNK = SLOT_PLAN_RECORD_SIZE * 200_000       # 1,000,000 bytes
+_SLOT_OBS_CHUNK = SLOT_OBS_RECORD_SIZE * 100_000         # 1,100,000 bytes
+_SLOT_LEDGER_CHUNK = SLOT_LEDGER_RECORD_SIZE * 100_000   # 1,000,000 bytes
+
+
+def _iter_struct_records(fd, record, chunk_size):
+    """Yield packed records from ``fd`` in bounded chunks via ``pread``.
+
+    The fd's shared offset is never used, so several iterators (and random
+    ``pread``/``pwrite`` callers) may coexist on one descriptor.  Every read
+    chunk is a whole number of records because the caller validated the file
+    length against the record size and the chunk size is record-aligned.
+    """
+    offset = 0
+    while True:
+        chunk = os.pread(fd, chunk_size, offset)
+        if not chunk:
+            return
+        for row in record.iter_unpack(chunk):
+            yield row
+        offset += len(chunk)
+
+
+class SlotAudit:
+    """Offline audit of planned/reported slots versus target observations.
+
+    Construct the audit once (the full validation and merge happen in
+    ``__init__``) and then call :meth:`observed` for one identity and
+    :meth:`review` for bounded ledger pages.  Use as a context manager so the
+    scratch ledger and all descriptors are released on exit; construction
+    failure also cleans every temporary file before ``ValueError`` propagates.
+    """
+
+    def __init__(self, plan_path, observations_path, scratch, *, slots):
+        if type(slots) is not int:
+            raise ValueError("slots must be an integer in 1..4")
+        if not SLOT_AUDIT_MIN_SLOTS <= slots <= SLOT_AUDIT_MAX_SLOTS:
+            raise ValueError(
+                f"slots must be in {SLOT_AUDIT_MIN_SLOTS}..{SLOT_AUDIT_MAX_SLOTS}")
+
+        scratch = os.fspath(scratch)
+        if not isinstance(scratch, (str, bytes)) or not os.path.isdir(scratch):
+            raise ValueError("scratch must be an existing directory")
+        if not os.access(scratch, os.W_OK):
+            raise ValueError("scratch must be writable")
+
+        self._slots = slots
+        self._closed = False
+        self._plan_fd = -1
+        self._obs_fd = -1
+        self._ledger_fd = -1
+        self._ledger_path = None
+        self._plan_count = 0
+        self._max_plan_tick = 0
+        self._max_obs_tick = 0
+        self._batch_starts = None   # array('I'), B+1 entries (last = plan count)
+        self._batch_active = None   # array('I'), B entries, exact active counts
+
+        try:
+            self._plan_fd, plan_size = self._open_regular_file(plan_path, "plan")
+            if plan_size <= 0 or plan_size % SLOT_PLAN_RECORD_SIZE != 0:
+                raise ValueError(
+                    "plan file must contain whole little-endian <IB> records")
+            plan_count = plan_size // SLOT_PLAN_RECORD_SIZE
+            if plan_count > SLOT_AUDIT_MAX_PLAN:
+                raise ValueError(
+                    f"plan may contain at most {SLOT_AUDIT_MAX_PLAN} records")
+            self._plan_count = plan_count
+
+            # First pass: validate the plan and record every batch boundary.
+            starts = array("I", [0])
+            previous_tick = None
+            seen = 0
+            for index, (planned, reported) in enumerate(
+                    _iter_struct_records(
+                        self._plan_fd, _SLOT_PLAN_RECORD, _SLOT_PLAN_CHUNK)):
+                seen += 1
+                if not 0 <= planned <= SLOT_AUDIT_MAX_TICK:
+                    raise ValueError(f"plan tick {planned} is out of range")
+                if reported not in (0, 1):
+                    raise ValueError(
+                        f"plan row {index} reported must be 0 or 1, got {reported}")
+                if previous_tick is not None and planned < previous_tick:
+                    raise ValueError("plan ticks must be non-decreasing")
+                if previous_tick is not None and planned != previous_tick:
+                    # A new equal-tick batch starts at this row.
+                    starts.append(index)
+                previous_tick = planned
+            if seen != plan_count:
+                raise ValueError("plan file length changed while reading")
+            starts.append(plan_count)  # sentinel end boundary
+            self._batch_starts = starts
+            self._max_plan_tick = previous_tick if previous_tick is not None else 0
+            batch_count = len(starts) - 1
+
+            self._obs_fd, obs_size = self._open_regular_file(
+                observations_path, "observations")
+            if obs_size % SLOT_OBS_RECORD_SIZE != 0:
+                raise ValueError(
+                    "observations file contains a truncated <IIBH> record")
+            obs_count = obs_size // SLOT_OBS_RECORD_SIZE
+            if obs_count > SLOT_AUDIT_MAX_OBSERVATIONS:
+                raise ValueError(
+                    f"observations may contain at most "
+                    f"{SLOT_AUDIT_MAX_OBSERVATIONS} records")
+
+            # The merged per-identity ledger is the only scratch file.
+            ledger_fd, ledger_path = tempfile.mkstemp(
+                prefix="slot-audit-ledger-", suffix=".bin", dir=scratch)
+            self._ledger_fd = ledger_fd
+            self._ledger_path = ledger_path
+            ledger_length = plan_count * SLOT_LEDGER_RECORD_SIZE
+            os.ftruncate(ledger_fd, ledger_length)
+            self._initialize_ledger(ledger_fd, ledger_length)
+
+            # Second pass: merge/deduplicate/conflict-check observations.
+            self._merge_observations(obs_count)
+
+            # Third pass: cross-event validation and batch active counts.
+            self._build_batch_active(batch_count)
+        except ValueError:
+            self.close()
+            raise
+        except OSError as exc:
+            self.close()
+            raise ValueError(f"SlotAudit could not read the audit files: {exc}") from exc
+        except BaseException:
+            self.close()
+            raise
+
+    # ------------------------------------------------------------------ setup
+
+    @staticmethod
+    def _open_regular_file(path, label):
+        try:
+            fd = os.open(os.fspath(path),
+                         os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        except OSError as exc:
+            raise ValueError(
+                f"cannot open {label} file {os.fspath(path)!r}: {exc}") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{label} path must name a regular file")
+            return fd, info.st_size
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+
+    @staticmethod
+    def _initialize_ledger(fd, length):
+        """Fill the ledger with the absent sentinel so zero bytes never read
+        as a valid tick (tick 0 is legal)."""
+        row = _SLOT_LEDGER_RECORD.pack(
+            _SLOT_TICK_ABSENT, _SLOT_TICK_ABSENT, 0)
+        chunk_records = min(
+            _SLOT_LEDGER_CHUNK // SLOT_LEDGER_RECORD_SIZE,
+            length // SLOT_LEDGER_RECORD_SIZE)
+        block = row * max(1, chunk_records)
+        offset = 0
+        while offset < length:
+            part = block[:min(len(block), length - offset)]
+            view = memoryview(part)
+            while view:
+                written = os.pwrite(fd, view, offset)
+                offset += written
+                view = view[written:]
+
+    def _merge_observations(self, obs_count):
+        """Stream every observation and fold it into the per-index ledger.
+
+        Exact duplicate rows leave the ledger untouched.  Two distinct rows for
+        the same identity and event kind are a conflict and reject the audit.
+        """
+        ledger_fd = self._ledger_fd
+        record = _SLOT_LEDGER_RECORD
+        for parsed in _iter_struct_records(
+                self._obs_fd, _SLOT_OBS_RECORD, _SLOT_OBS_CHUNK):
+            index, tick, kind, status = parsed
+            if index >= self._plan_count:
+                raise ValueError(
+                    f"observation references unknown identity {index}")
+            if not 0 <= tick <= SLOT_AUDIT_MAX_TICK:
+                raise ValueError(
+                    f"observation tick {tick} for identity {index} out of range")
+            if tick > self._max_obs_tick:
+                self._max_obs_tick = tick
+
+            offset = index * SLOT_LEDGER_RECORD_SIZE
+            old_recv, old_comp, old_status = record.unpack(
+                os.pread(ledger_fd, SLOT_LEDGER_RECORD_SIZE, offset))
+
+            if kind == 0:
+                # Receive event: its status field is fixed at zero by contract.
+                if status != 0:
+                    raise ValueError(
+                        f"receive observation for identity {index} must have "
+                        f"status 0, got {status}")
+                if old_recv == _SLOT_TICK_ABSENT:
+                    os.pwrite(ledger_fd, record.pack(
+                        tick, old_comp, old_status), offset)
+                elif old_recv != tick:
+                    raise ValueError(
+                        f"conflicting receive ticks for identity {index}: "
+                        f"{old_recv} != {tick}")
+                # Same identity/kind/tick is the merged identical observation.
+            elif kind == 1:
+                if not 100 <= status <= 599:
+                    raise ValueError(
+                        f"completion status for identity {index} must be in "
+                        f"100..599, got {status}")
+                if old_status == 0:
+                    os.pwrite(ledger_fd, record.pack(
+                        old_recv, tick, status), offset)
+                elif old_comp != tick or old_status != status:
+                    raise ValueError(
+                        f"conflicting completion observations for identity "
+                        f"{index}: ({old_comp}, {old_status}) vs "
+                        f"({tick}, {status})")
+                # Exact duplicate completion is merged.
+            else:
+                raise ValueError(
+                    f"observation kind must be 0 (receive) or 1 (completion), "
+                    f"got {kind} for identity {index}")
+
+    def _build_batch_active(self, batch_count):
+        """Validate every merged identity and compute each batch's active count.
+
+        For a batch at tick T, ``active`` counts observed samples belonging to
+        strictly earlier batches with ``recv <= T < completion``.  A tick
+        difference array gives the interval coverage ``raw(T)`` for all ticks;
+        the sweep also counts same-batch samples whose receive tick equals the
+        batch tick (the one edge where the global interval coverage includes
+        the batch's own probes), and subtracts that correction.
+        """
+        plan_count = self._plan_count
+        starts = self._batch_starts
+
+        # Difference array over the observed tick domain (bounded by the
+        # 2,000,000 contract): each complete sample adds +1 at its receive
+        # tick and -1 just after its completion tick.  Sizing to the actual
+        # data keeps small audits at a few dozen bytes instead of 8 MiB.
+        tick_domain = max(self._max_plan_tick, self._max_obs_tick)
+        diff = array("i", [0]) * (tick_domain + 2)
+        # Temporarily holds, per batch, the count of its own samples whose
+        # receive tick equals the batch tick; repurposed into ``active``.
+        same_batch = array("I", [0]) * batch_count
+
+        plan_rows = _iter_struct_records(
+            self._plan_fd, _SLOT_PLAN_RECORD, _SLOT_PLAN_CHUNK)
+        ledger_rows = _iter_struct_records(
+            self._ledger_fd, _SLOT_LEDGER_RECORD, _SLOT_LEDGER_CHUNK)
+
+        batch = 0
+        for index, (plan_row, ledger_row) in enumerate(zip(plan_rows, ledger_rows)):
+            planned, _reported = plan_row
+            recv, completed, status = ledger_row
+
+            if index == starts[batch + 1]:
+                batch += 1
+
+            if recv == _SLOT_TICK_ABSENT:
+                if completed != _SLOT_TICK_ABSENT:
+                    raise ValueError(
+                        f"identity {index} has a completion but no receive")
+                continue
+            if completed == _SLOT_TICK_ABSENT:
+                raise ValueError(
+                    f"identity {index} has a receive but no completion")
+            if not 100 <= status <= 599:
+                raise ValueError(
+                    f"identity {index} has an illegal completion status {status}")
+            if completed <= recv:
+                raise ValueError(
+                    f"identity {index} completion tick {completed} is not "
+                    f"later than receive tick {recv}")
+            if recv < planned:
+                raise ValueError(
+                    f"identity {index} received at tick {recv} before its "
+                    f"planned tick {planned}")
+
+            diff[recv] += 1
+            diff[completed] -= 1
+            if recv == planned:
+                same_batch[batch] += 1
+
+        # Prefix sum up to the largest batch tick: every queried batch tick is
+        # a plan tick and the coverage at those ticks only depends on diff
+        # entries at or below them.  ``diff[t]`` becomes the number of
+        # intervals covering tick t.
+        coverage = 0
+        for tick in range(self._max_plan_tick + 1):
+            coverage += diff[tick]
+            diff[tick] = coverage
+
+        # Resolve the per-batch exact active counts in the same compact array.
+        active = same_batch
+        for batch_id in range(batch_count):
+            first_index = starts[batch_id]
+            tick_raw = os.pread(
+                self._plan_fd, 4, first_index * SLOT_PLAN_RECORD_SIZE)
+            (batch_tick,) = struct.unpack("<I", tick_raw)
+            active[batch_id] = diff[batch_tick] - active[batch_id]
+        self._batch_active = active
+        # diff is no longer needed; drop the reference before serving queries.
+        del diff
+
+    # ------------------------------------------------------------- context mgmt
+
+    def __enter__(self):
+        if self._closed:
+            raise ValueError("SlotAudit is closed")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self):
+        """Close descriptors and remove the scratch ledger (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        for attr in ("_plan_fd", "_obs_fd", "_ledger_fd"):
+            fd = getattr(self, attr, -1)
+            if isinstance(fd, int) and fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                setattr(self, attr, -1)
+        if self._ledger_path is not None:
+            try:
+                os.unlink(self._ledger_path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass
+            self._ledger_path = None
+
+    # ----------------------------------------------------------------- queries
+
+    @staticmethod
+    def _require_strict_int(value, label):
+        # ``type(x) is int`` rejects bool (bool is a subclass but not int).
+        if type(value) is not int:
+            raise ValueError(f"{label} must be an integer")
+
+    def observed(self, index):
+        """Return ``(received_tick, completed_tick, status)`` for one identity.
+
+        Returns ``None`` when the target has no merged observation for the
+        identity.  This is the target-side truth and is independent of the
+        controller's ``reported`` flag.  Out-of-range or non-integer indices
+        (booleans included) raise :class:`ValueError`.
+        """
+        self._require_strict_int(index, "index")
+        if not 0 <= index < self._plan_count:
+            raise ValueError(
+                f"index {index} is outside the plan (0..{self._plan_count - 1})")
+        if self._closed:
+            raise ValueError("SlotAudit is closed")
+
+        raw = os.pread(
+            self._ledger_fd, SLOT_LEDGER_RECORD_SIZE,
+            index * SLOT_LEDGER_RECORD_SIZE)
+        recv, completed, status = _SLOT_LEDGER_RECORD.unpack(raw)
+        if recv == _SLOT_TICK_ABSENT and completed == _SLOT_TICK_ABSENT:
+            return None
+        return recv, completed, status
+
+    def review(self, start, limit):
+        """Return up to ``limit`` ledger rows starting at plan index ``start``.
+
+        Each row is ``(index, planned, reported, active, expected)``.
+        ``active`` is the exact number of earlier-batch samples still
+        outstanding at this batch tick; ``expected`` is 1 for the first
+        ``max(0, slots - active)`` probes of the batch in plan order and 0
+        otherwise.  ``0 <= start <= plan_count`` and ``1 <= limit <= 256``
+        are required; booleans are not accepted as integers.
+        """
+        self._require_strict_int(start, "start")
+        self._require_strict_int(limit, "limit")
+        if not 0 <= start <= self._plan_count:
+            raise ValueError(
+                f"start must be in 0..{self._plan_count}, got {start}")
+        if not SLOT_AUDIT_MIN_LIMIT <= limit <= SLOT_AUDIT_MAX_LIMIT:
+            raise ValueError(
+                f"limit must be in {SLOT_AUDIT_MIN_LIMIT}.."
+                f"{SLOT_AUDIT_MAX_LIMIT}")
+        if self._closed:
+            raise ValueError("SlotAudit is closed")
+
+        count = min(limit, self._plan_count - start)
+        if count == 0:
+            return ()
+
+        page = os.pread(
+            self._plan_fd, count * SLOT_PLAN_RECORD_SIZE,
+            start * SLOT_PLAN_RECORD_SIZE)
+        if len(page) != count * SLOT_PLAN_RECORD_SIZE:
+            raise OSError("short read while reading the plan page")
+
+        starts = self._batch_starts
+        actives = self._batch_active
+        slots = self._slots
+        batch = bisect_right(starts, start) - 1
+        rows = []
+        for offset in range(count):
+            index = start + offset
+            planned, reported = _SLOT_PLAN_RECORD.unpack_from(
+                page, offset * SLOT_PLAN_RECORD_SIZE)
+            while index >= starts[batch + 1]:
+                batch += 1
+            active = actives[batch]
+            position = index - starts[batch]
+            free_slots = slots - active
+            if free_slots < 0:
+                free_slots = 0
+            expected = 1 if position < free_slots else 0
+            rows.append((index, planned, reported, active, expected))
+        return tuple(rows)

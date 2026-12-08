@@ -50,6 +50,18 @@ Each real GET carries `X-Probe-Run` and `X-Probe-Index`, and one identity receiv
 
 `test_rangecanary.py` mirrors the exact 80 MiB acceptance with synchronized servers: the reference writes only after the candidate GET arrives and the candidate audit body waits for the reference to finish; the candidate corrupts chunk 1 offset 17 so `audit()` returns qualified `(0, 2, …, 79)` with offset `1048593` and `complete=True`; `deliver([0,5), …)` produces candidate ranges `[0,1)` and `[2,5)` (the `[2,5)` server releases chunks 3/4 only after the sink receives chunk 2, with chunk 3 corrupt), reference fallback ranges exactly chunks 1 and 3, and five correct in-order sink blocks. It also covers mid-chunk-2 audit truncation (`((0,1), None, False)`), invalid candidate headers, reference identity/short-read failure retaining the prior evidence, validation, sink-exception semantics, delivery truncation recovery, the tracemalloc/scratch budgets at 1/1 MiB/128 MiB, and the legacy `Probe` still ending sampling at headers when a 200 response with a declared body is held.
 
+## Offline slot-audit reconciliation (`SlotAudit`)
+
+`SlotAudit(plan_path, observations_path, scratch, *, slots)` is a context manager for the post-run cross-check between the controller's ledger and the target's receive/completion collectors. It reads two immutable files once at construction and performs the whole audit; afterwards `observed(index)` and `review(start, limit)` answer from compact random-access state without rescanning either input. `slots` is a strict integer in 1..4 (booleans rejected).
+
+The plan file holds 1–2,000,000 little-endian `<IB>` records `(planned, reported)` in original order; the row number is the probe identity, `planned` is non-decreasing and equal ticks form one batch already advanced by the controller, and `reported` is 0/1. The observations file holds 0–6,000,000 little-endian `<IIBH>` records `(index, tick, kind, status)` in arbitrary order: `kind=0` is a receive with `status=0`, `kind=1` is a completion with status 100–599; every tick lies in 0..2,000,000.
+
+Byte-identical observations are merged. A conflicting value for the same identity and event, an unknown identity, an identity seen with only one event class, a receive earlier than the plan, a completion not strictly later than the receive, or any malformed/out-of-range record rejects the entire audit with `ValueError`; every scratch temporary file is removed on that failure and on context exit. Identities without observations are legal and `observed(index)` returns `None`; otherwise it returns `(received_tick, completed_tick, status)`, independent of the controller's `reported`.
+
+`review(start, limit)` returns at most `limit` tuples `(index, planned, reported, active, expected)` for `0 <= start <= plan_count` and `1 <= limit <= 256` (strict ints, booleans rejected). For a batch at tick `T`, `active` counts only samples from strictly earlier batches that were received by `T` (`recv <= T`) and complete after `T` (`comp > T`); observed samples count even when the controller reported them unsent, and never-received probes occupy no slot. Within the batch, in plan order, the first `max(0, slots - active)` probes get `expected=1` and the rest `0`. `reported=0, expected=1` is a missed send; `reported=1, expected=0` is a false send.
+
+The merged per-identity ledger is one fixed-width scratch file (10 bytes/index, at most 20 MiB logical; the total logical length of temporary files in the caller's exclusive empty `scratch` stays far below the 128 MiB budget and is cleaned on exit/failure). Resident state is compact `array` tables plus bounded chunk buffers, so the full 2,000,000-plan / 6,000,000-observation audit (with reverse-order completions and an exact duplicate per identity) completes inside `ulimit -v 65536` (measured peak VmSize ≈ 47 MiB) and both queries start at any legal index via bounded `pread` pages. `test_slot_audit.py` mirrors the exact one-slot acceptance (plan `[0,1,2,2,3,4,4]`, reports `[1,0,1,0,0,0,1]`; observations 0 `(1,3,200)`, 3 `(2,4,200)`, 6 `(4,5,200)` shuffled with a duplicated completion: `observed(2) is None`, `observed(3) == (2,4,200)`, index 2 false-send, index 4 still waiting, index 5 missed and index 6 false-send; moving identity 0's receive to tick 2 flips index 1 to missed; a conflicting completion rejects the audit) plus multi-slot allocation, the validation/cleanup matrix and a deterministic brute-force randomized oracle.
+
 ## Run locally
 
 Python 3.9+ with the standard library. The demos and tests use real local HTTP servers with synthetic responses and synchronization events; they require no external service or fixed port.
@@ -59,6 +71,8 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -B -m unittest -v
 .venv/bin/python -B demo.py
+.venv/bin/python -B -m unittest -v test_probe
+.venv/bin/python -B -m unittest -v test_slot_audit
 .venv/bin/python -B -m unittest -v test_routed
 .venv/bin/python -B -m unittest -v test_campaign
 .venv/bin/python -B -m unittest -v test_failover
